@@ -39,33 +39,20 @@ cekAkses('dashboard');
         <h2>Selamat datang, <?= htmlspecialchars($_SESSION['username']) ?></h2>
         <p>Anda masuk sebagai <strong><?= htmlspecialchars($_SESSION['nama_role']) ?></strong>.</p>
 
-<div class="menu">
-
-    <?php if (bolehAkses('barang')): ?>
-        <a href="<?= BASE_URL ?>pages/barang/index.php">
-            Data Barang
-        </a>
-    <?php endif; ?>
-
-    <?php if (bolehAkses('penjualan')): ?>
-        <a href="<?= BASE_URL ?>pages/penjualan/index.php">
-            Penjualan
-        </a>
-    <?php endif; ?>
-
-    <a href="<?= BASE_URL ?>pages/database/function.php">
-        Function
-    </a>
-
-    <a href="<?= BASE_URL ?>pages/database/procedure.php">
-        Stored Procedure
-    </a>
-
-    <a href="<?= BASE_URL ?>pages/database/trigger.php">
-        Trigger
-    </a>
-
-</div>
+        <div class="menu">
+            <?php if (bolehAkses('barang')): ?>
+                <a href="<?= BASE_URL ?>pages/barang/index.php">Data Barang</a>
+            <?php endif; ?>
+            <?php if (bolehAkses('pengadaan')): ?>
+                <a href="<?= BASE_URL ?>pages/pengadaan/index.php">Pengadaan Barang</a>
+            <?php endif; ?>
+            <?php if (bolehAkses('penerimaan')): ?>
+                <a href="<?= BASE_URL ?>pages/penerimaan/index.php">Penerimaan Barang</a>
+            <?php endif; ?>
+            <?php if (bolehAkses('penjualan')): ?>
+                <a href="<?= BASE_URL ?>pages/penjualan/index.php">Penjualan</a>
+            <?php endif; ?>
+        </div>
     </main>
 </body>
 </html>
