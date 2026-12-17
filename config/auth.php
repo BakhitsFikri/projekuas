@@ -20,11 +20,11 @@ if (!defined('BASE_URL')) {
  * Nama halaman = nama folder di pages/ ; 'dashboard' = index.php di root.
  */
 $AKSES = [
-    1 => ['dashboard', 'satuan', 'vendor', 'role', 'barang', 'user', 'margin_penjualan', 'penjualan', 'pengadaan', 'penerimaan'], // Administrator (super admin)
-    2 => ['dashboard', 'satuan', 'vendor', 'barang', 'penerimaan'],                                           // Staff Gudang
-    3 => ['dashboard', 'penjualan'],                                                                   // Kasir
-    4 => ['dashboard', 'vendor', 'barang', 'pengadaan'],                                               // Staff Pembelian (manager)
-    5 => ['dashboard', 'satuan', 'vendor', 'role', 'barang', 'user', 'margin_penjualan', 'penjualan', 'pengadaan', 'penerimaan'], // Supervisor (lihat saja)
+    1 => ['dashboard', 'satuan', 'vendor', 'role', 'barang', 'user', 'margin_penjualan', 'penjualan', 'pengadaan', 'penerimaan', 'kartu_stok'],
+    2 => ['dashboard', 'satuan', 'vendor', 'barang', 'penerimaan', 'kartu_stok'],
+    3 => ['dashboard', 'penjualan'],
+    4 => ['dashboard', 'vendor', 'barang', 'pengadaan'],
+    5 => ['dashboard', 'satuan', 'vendor', 'role', 'barang', 'user', 'margin_penjualan', 'penjualan', 'pengadaan', 'penerimaan', 'kartu_stok'],
 ];
 
 $BACA_SAJA = [5]; // role yang hanya boleh melihat data

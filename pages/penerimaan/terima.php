@@ -2,209 +2,394 @@
 require_once __DIR__ . '/../../config/auth.php';
 cekAkses('penerimaan');
 
-// Role yang hanya boleh melihat (Supervisor) tidak boleh menerima barang
 if (baca_saja()) {
-    http_response_code(403);
-    die('Akses ditolak: role Anda hanya dapat melihat data.');
+    die("Anda hanya memiliki akses baca.");
 }
 
 require_once __DIR__ . '/../../config/database.php';
 
-$id = (int) ($_GET['id'] ?? 0);
+$idpengadaan = (int) ($_GET['id'] ?? 0);
 
-$stmt = $pdo->prepare(
-    "SELECT p.idpengadaan, p.STATUS AS status_pengadaan, p.`timestamp` AS tanggal, v.nama_vendor
-     FROM pengadaan p
-     LEFT JOIN vendor v ON v.idvendor = p.vendor_idvendor
-     WHERE p.idpengadaan = ?"
-);
-$stmt->execute([$id]);
-$p = $stmt->fetch(PDO::FETCH_ASSOC);
-
-$items = [];
-if ($p) {
-    $stmtItem = $pdo->prepare(
-        "SELECT d.iddetail_pengadaan, d.idbarang, b.nama, d.jumlah, d.harga_satuan
-         FROM detail_pengadaan d
-         LEFT JOIN barang b ON b.idbarang = d.idbarang
-         WHERE d.idpengadaan = ?
-         ORDER BY d.iddetail_pengadaan"
-    );
-    $stmtItem->execute([$id]);
-    $items = $stmtItem->fetchAll(PDO::FETCH_ASSOC);
+// =========================================
+// TOKEN KEAMANAN
+// =========================================
+if (empty($_SESSION['csrf_penerimaan'])) {
+    $_SESSION['csrf_penerimaan'] = bin2hex(random_bytes(32));
 }
 
-$sudahDiterima = $p && $p['status_pengadaan'] !== 'P';
-$error = '';
+// =========================================
+// AMBIL DATA PENGADAAN
+// =========================================
+$stmt = $pdo->prepare("
+    SELECT
+        p.idpengadaan,
+        p.`timestamp`,
+        p.total_nilai,
+        p.status,
+        v.nama_vendor
+    FROM pengadaan p
+    LEFT JOIN vendor v
+        ON v.idvendor = p.vendor_idvendor
+    WHERE p.idpengadaan = ?
+");
 
-if ($p && !$sudahDiterima && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    $terima = $_POST['terima'] ?? [];
-    $rows = [];
+$stmt->execute([$idpengadaan]);
+$pengadaan = $stmt->fetch(PDO::FETCH_ASSOC);
 
-    foreach ($items as $it) {
-        $jml = (int) ($terima[$it['iddetail_pengadaan']] ?? 0);
-        if ($jml < 0 || $jml > (int) $it['jumlah']) {
-            $error = 'Jumlah diterima untuk "' . $it['nama'] . '" tidak boleh melebihi jumlah pesanan.';
-            break;
+if (!$pengadaan) {
+    die("Pengadaan tidak ditemukan.");
+}
+
+// =========================================
+// AMBIL DETAIL BARANG PENGADAAN
+// =========================================
+$stmt = $pdo->prepare("
+    SELECT
+        dp.idbarang,
+        b.nama,
+        dp.jumlah,
+        dp.harga_satuan,
+        dp.subtotal
+    FROM detail_pengadaan dp
+    LEFT JOIN barang b
+        ON b.idbarang = dp.idbarang
+    WHERE dp.idpengadaan = ?
+    ORDER BY dp.iddetail_pengadaan
+");
+
+$stmt->execute([$idpengadaan]);
+$detail = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// =========================================
+// CEK APAKAH SUDAH PERNAH DITERIMA
+// =========================================
+$stmt = $pdo->prepare("
+    SELECT COUNT(*)
+    FROM penerimaan
+    WHERE idpengadaan = ?
+");
+
+$stmt->execute([$idpengadaan]);
+$sudahDiterima = (int) $stmt->fetchColumn() > 0;
+
+// =========================================
+// PROSES PENERIMAAN
+// =========================================
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    try {
+
+        // Validasi token keamanan
+        if (!hash_equals(
+            $_SESSION['csrf_penerimaan'],
+            $_POST['csrf_token'] ?? ''
+        )) {
+            throw new Exception("Token keamanan tidak valid.");
         }
-        if ($jml > 0) {
-            $rows[] = ['idbarang' => (int) $it['idbarang'], 'jumlah' => $jml, 'harga' => (int) $it['harga_satuan']];
+
+        // Pengadaan harus sudah disetujui
+        if ($pengadaan['status'] !== 'S') {
+            throw new Exception(
+                "Pengadaan belum disetujui. Status harus Setuju."
+            );
         }
-    }
-    if ($error === '' && count($rows) === 0) {
-        $error = 'Isi minimal satu barang yang diterima.';
-    }
 
-    if ($error === '') {
-        try {
-            $pdo->beginTransaction();
-
-            // Cegah penerimaan ganda untuk pengadaan yang sama
-            $cek = $pdo->prepare("SELECT STATUS FROM pengadaan WHERE idpengadaan = ? FOR UPDATE");
-            $cek->execute([$id]);
-            if ($cek->fetchColumn() !== 'P') {
-                throw new Exception('Pengadaan ini sudah diterima.');
-            }
-
-            $idpenerimaan = (int) $pdo->query("SELECT COALESCE(MAX(idpenerimaan), 0) + 1 FROM penerimaan")->fetchColumn();
-            $iddetail     = (int) $pdo->query("SELECT COALESCE(MAX(iddetail_penerimaan), 0) FROM detail_penerimaan")->fetchColumn();
-            $idkartu      = (int) $pdo->query("SELECT COALESCE(MAX(idkartu_stok), 0) FROM kartu_stok")->fetchColumn();
-
-            // STATUS 'S' = selesai diterima
-            $pdo->prepare(
-                "INSERT INTO penerimaan (idpenerimaan, created_at, STATUS, idpengadaan, iduser)
-                 VALUES (?, NOW(), 'S', ?, ?)"
-            )->execute([$idpenerimaan, $id, $_SESSION['iduser']]);
-
-            $stmtDetail = $pdo->prepare(
-                "INSERT INTO detail_penerimaan
-                    (iddetail_penerimaan, idpenerimaan, barang_idbarang, jumlah_terima, harga_satuan_terima, sub_total_terima)
-                 VALUES (?, ?, ?, ?, ?, ?)"
+        // Cegah penerimaan ganda
+        if ($sudahDiterima) {
+            throw new Exception(
+                "Pengadaan ini sudah pernah diterima."
             );
-            $stmtStok = $pdo->prepare(
-                "SELECT stok FROM kartu_stok WHERE idbarang = ?
-                 ORDER BY created_at DESC, idkartu_stok DESC LIMIT 1"
-            );
-            $stmtKartu = $pdo->prepare(
-                "INSERT INTO kartu_stok
-                    (idkartu_stok, jenis_transaksi, masuk, keluar, stok, created_at, idtransaksi, idbarang)
-                 VALUES (?, 'P', ?, 0, ?, NOW(), ?, ?)"
-            );
-
-            foreach ($rows as $r) {
-                $iddetail++;
-                $stmtDetail->execute([
-                    $iddetail, $idpenerimaan, $r['idbarang'], $r['jumlah'],
-                    $r['harga'], $r['harga'] * $r['jumlah']
-                ]);
-
-                // Tambah stok di kartu stok
-                $stmtStok->execute([$r['idbarang']]);
-                $stokAwal = (int) ($stmtStok->fetchColumn() ?: 0);
-
-                $idkartu++;
-                $stmtKartu->execute([$idkartu, $r['jumlah'], $stokAwal + $r['jumlah'], $idpenerimaan, $r['idbarang']]);
-            }
-
-            // Pengadaan ditandai selesai
-            $pdo->prepare("UPDATE pengadaan SET STATUS = 'S' WHERE idpengadaan = ?")->execute([$id]);
-
-            $pdo->commit();
-            $_SESSION['pesan'] = 'Penerimaan #' . $idpenerimaan . ' berhasil disimpan. Stok barang sudah bertambah.';
-            header('Location: index.php');
-            exit;
-        } catch (Exception $e) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            $error = 'Gagal menyimpan penerimaan: ' . $e->getMessage();
         }
+
+        // Cegah detail kosong
+        if (empty($detail)) {
+            throw new Exception(
+                "Detail pengadaan kosong, tidak dapat diproses."
+            );
+        }
+
+        $pdo->beginTransaction();
+
+        $stmtSP = $pdo->prepare("
+            CALL sp_proses_penerimaan(?, ?)
+        ");
+
+        $stmtSP->execute([
+            $idpengadaan,
+            (int) $_SESSION['iduser']
+        ]);
+
+        // Ambil hasil SP
+        $hasil = $stmtSP->fetch(PDO::FETCH_ASSOC);
+
+        // Bersihkan result set CALL agar koneksi PDO
+        // dapat digunakan kembali
+        while ($stmtSP->nextRowset()) {
+            // Kosongkan result set berikutnya
+        }
+
+        $stmtSP->closeCursor();
+
+        // Validasi hasil Stored Procedure
+        if (
+            !$hasil ||
+            ($hasil['pesan'] ?? '') !==
+            'Penerimaan berhasil diproses'
+        ) {
+            throw new Exception(
+                $hasil['pesan'] ??
+                "Stored Procedure gagal memproses penerimaan."
+            );
+        }
+
+        // Simpan transaksi
+        $pdo->commit();
+
+        $_SESSION['pesan'] =
+            "Penerimaan pengadaan #{$idpengadaan} berhasil diproses.";
+
+        header("Location: index.php");
+        exit;
+
+    } catch (Throwable $e) {
+
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+
+        $_SESSION['pesan'] =
+            "Gagal memproses penerimaan: " . $e->getMessage();
+
+        header("Location: index.php");
+        exit;
     }
 }
 ?>
+
 <!DOCTYPE html>
 <html lang="id">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Terima Barang - Sistem Informasi</title>
-    <link rel="stylesheet" href="<?= BASE_URL ?>assets/css/tema.css">
+
+    <title>Konfirmasi Penerimaan</title>
+
+    <link rel="stylesheet"
+          href="<?= BASE_URL ?>assets/css/style.css">
 </head>
+
 <body>
 
-    <header class="atas">
-        <span><a href="index.php">&larr; Penerimaan Barang</a></span>
-        <span>
-            <?= htmlspecialchars($_SESSION['username']) ?>
-            (<?= htmlspecialchars($_SESSION['nama_role']) ?>)
-            &nbsp;|&nbsp; <a href="<?= BASE_URL ?>logout.php">Keluar</a>
-        </span>
-    </header>
+<header class="atas">
+    <span>
+        <a href="index.php">&larr; Kembali ke Penerimaan</a>
+    </span>
 
-    <main>
-        <?php if (!$p): ?>
-            <div class="alert alert-error">Data pengadaan tidak ditemukan.</div>
-            <a href="index.php" class="btn btn-batal">Kembali</a>
+    <span>
+        <?= htmlspecialchars($_SESSION['username']) ?>
+        (<?= htmlspecialchars($_SESSION['nama_role']) ?>)
+        &nbsp;|&nbsp;
+        <a href="<?= BASE_URL ?>logout.php">Keluar</a>
+    </span>
+</header>
 
-        <?php elseif ($sudahDiterima): ?>
-            <div class="alert alert-error">Pengadaan #<?= (int) $p['idpengadaan'] ?> sudah diterima sebelumnya.</div>
-            <a href="index.php" class="btn btn-batal">Kembali</a>
+<main>
 
-        <?php else: ?>
-            <div class="judul">
-                <div>
-                    <h1>Terima Barang dari Pengadaan #<?= (int) $p['idpengadaan'] ?></h1>
-                    <p>Vendor: <?= htmlspecialchars($p['nama_vendor'] ?? '-') ?>.
-                       Isi jumlah barang yang benar-benar diterima.</p>
-                </div>
+    <div class="judul">
+        <div>
+            <h1>Konfirmasi Penerimaan Barang</h1>
+            <p>Periksa barang sebelum memproses penerimaan.</p>
+        </div>
+    </div>
+
+    <!-- INFORMASI PENGADAAN -->
+    <div class="kartu isi">
+
+        <div class="info">
+
+            <div>
+                <small>ID Pengadaan</small>
+                #<?= (int) $pengadaan['idpengadaan'] ?>
             </div>
 
-            <?php if ($error): ?>
-                <div class="alert alert-error"><?= htmlspecialchars($error) ?></div>
-            <?php endif; ?>
+            <div>
+                <small>Vendor</small>
+                <?= htmlspecialchars(
+                    $pengadaan['nama_vendor'] ?? '-'
+                ) ?>
+            </div>
 
-            <form method="post">
-                <div class="kartu">
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>Barang</th>
-                                <th class="angka">Dipesan</th>
-                                <th class="angka">Harga Satuan</th>
-                                <th style="width:160px;">Jumlah Diterima</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <?php foreach ($items as $it): ?>
-                            <?php
-                                $nilai = isset($_POST['terima'][$it['iddetail_pengadaan']])
-                                       ? (int) $_POST['terima'][$it['iddetail_pengadaan']]
-                                       : (int) $it['jumlah'];
-                            ?>
-                            <tr>
-                                <td><?= htmlspecialchars($it['nama'] ?? '-') ?></td>
-                                <td class="angka"><?= (int) $it['jumlah'] ?></td>
-                                <td class="angka">Rp <?= number_format($it['harga_satuan'], 0, ',', '.') ?></td>
-                                <td>
-                                    <input type="number" name="terima[<?= (int) $it['iddetail_pengadaan'] ?>]"
-                                           min="0" max="<?= (int) $it['jumlah'] ?>" value="<?= $nilai ?>">
-                                </td>
-                            </tr>
-                            <?php endforeach; ?>
-                            <?php if (empty($items)): ?>
-                            <tr><td colspan="4" class="kosong">Pengadaan ini tidak memiliki rincian barang.</td></tr>
-                            <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
+            <div>
+                <small>Tanggal Pengadaan</small>
+                <?= htmlspecialchars(
+                    (string) $pengadaan['timestamp']
+                ) ?>
+            </div>
 
-                <p>
-                    <button type="submit" class="btn btn-utama">Simpan Penerimaan</button>
-                    <a href="index.php" class="btn btn-batal">Batal</a>
-                </p>
+            <div>
+                <small>Status</small>
+
+                <?php if ($pengadaan['status'] === 'S'): ?>
+                    <span class="badge aktif">Setuju</span>
+                <?php else: ?>
+                    <span class="badge proses">Pending</span>
+                <?php endif; ?>
+
+            </div>
+
+        </div>
+
+        <div style="margin-top:20px;">
+            <strong>Total Pengadaan:</strong>
+
+            Rp <?= number_format(
+                (float) $pengadaan['total_nilai'],
+                0,
+                ',',
+                '.'
+            ) ?>
+        </div>
+
+    </div>
+
+    <!-- DAFTAR BARANG -->
+    <div class="kartu">
+
+        <h3>Daftar Barang yang Akan Diterima</h3>
+
+        <table>
+            <thead>
+                <tr>
+                    <th>No.</th>
+                    <th>Nama Barang</th>
+                    <th class="angka">Jumlah</th>
+                    <th class="angka">Harga Satuan</th>
+                    <th class="angka">Subtotal</th>
+                </tr>
+            </thead>
+
+            <tbody>
+
+                <?php foreach ($detail as $i => $d): ?>
+
+                    <tr>
+                        <td><?= $i + 1 ?></td>
+
+                        <td>
+                            <?= htmlspecialchars($d['nama'] ?? '-') ?>
+                        </td>
+
+                        <td class="angka">
+                            <?= number_format(
+                                (int) $d['jumlah'],
+                                0,
+                                ',',
+                                '.'
+                            ) ?>
+                        </td>
+
+                        <td class="angka">
+                            Rp <?= number_format(
+                                (float) $d['harga_satuan'],
+                                0,
+                                ',',
+                                '.'
+                            ) ?>
+                        </td>
+
+                        <td class="angka">
+                            Rp <?= number_format(
+                                (float) $d['subtotal'],
+                                0,
+                                ',',
+                                '.'
+                            ) ?>
+                        </td>
+                    </tr>
+
+                <?php endforeach; ?>
+
+                <?php if (empty($detail)): ?>
+
+                    <tr>
+                        <td colspan="5" class="kosong">
+                            Tidak ada detail barang pengadaan.
+                        </td>
+                    </tr>
+
+                <?php endif; ?>
+
+            </tbody>
+        </table>
+
+    </div>
+
+    <!-- INFORMASI PROSES -->
+    <div class="alert alert-sukses">
+        Seluruh barang akan diterima sesuai jumlah pesanan.
+        Stok akan dicatat otomatis oleh Trigger database
+        setelah penerimaan berhasil diproses.
+    </div>
+
+    <!-- TOMBOL PROSES -->
+    <?php if ($sudahDiterima): ?>
+
+        <div class="alert alert-error">
+            Pengadaan ini sudah pernah diterima.
+        </div>
+
+        <a href="index.php" class="btn btn-batal">
+            Kembali
+        </a>
+
+    <?php elseif ($pengadaan['status'] !== 'S'): ?>
+
+        <div class="alert alert-error">
+            Pengadaan masih Pending dan belum dapat diterima.
+            Pengadaan harus disetujui terlebih dahulu.
+        </div>
+
+        <a href="index.php" class="btn btn-batal">
+            Kembali
+        </a>
+
+    <?php elseif (empty($detail)): ?>
+
+        <div class="alert alert-error">
+            Detail pengadaan kosong. Penerimaan tidak dapat diproses.
+        </div>
+
+        <a href="index.php" class="btn btn-batal">
+            Kembali
+        </a>
+
+    <?php else: ?>
+
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+
+            <form method="POST"
+                  onsubmit="return confirm('Yakin ingin menerima SELURUH barang sesuai pesanan? Stok akan bertambah otomatis.')">
+
+                <input type="hidden"
+                       name="csrf_token"
+                       value="<?= htmlspecialchars(
+                           $_SESSION['csrf_penerimaan']
+                       ) ?>">
+
+                <button type="submit" class="btn btn-utama">
+                    Konfirmasi Penerimaan
+                </button>
+
             </form>
-        <?php endif; ?>
-    </main>
+
+            <a href="index.php" class="btn btn-batal">
+                Batal
+            </a>
+
+        </div>
+
+    <?php endif; ?>
+
+</main>
 
 </body>
 </html>
